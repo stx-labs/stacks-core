@@ -15,13 +15,16 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 pub use clarity_types::errors::{
-    Error, IncomparableError, InterpreterError, InterpreterResult, RuntimeErrorType,
-    ShortReturnType, WasmError,
+    EarlyReturnError, IncomparableError, RuntimeError, VmExecutionError, VmInternalError,
 };
 
+#[cfg(feature = "clarity-wasm")]
+pub use clarity_types::errors::WasmError;
+
 pub use crate::vm::analysis::errors::{
-    check_argument_count, check_arguments_at_least, check_arguments_at_most, CheckErrors,
-    SyntaxBindingError, SyntaxBindingErrorType,
+    check_argument_count, check_arguments_at_least, check_arguments_at_most, CheckErrorKind,
+    CommonCheckErrorKind, StaticCheckError, StaticCheckErrorKind, SyntaxBindingError,
+    SyntaxBindingErrorType,
 };
 
 #[cfg(test)]
@@ -32,7 +35,7 @@ mod test {
     fn error_formats() {
         let t = "(/ 10 0)";
         let expected = "DivisionByZero
- Stack Trace:
+ Stack Trace: 
 _native_:native_div
 ";
 
