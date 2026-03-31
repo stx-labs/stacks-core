@@ -20,7 +20,7 @@ use clarity_types::representations::ClarityName;
 use clarity_types::types::{QualifiedContractIdentifier, TraitIdentifier};
 use stacks_common::types::StacksEpochId;
 
-use crate::vm::analysis::errors::{CheckError, CheckErrors};
+use crate::vm::analysis::errors::{StaticCheckError, StaticCheckErrorKind};
 use crate::vm::analysis::type_checker::ContractAnalysis;
 use crate::vm::database::{
     ClarityBackingStore, ClarityDeserializable, ClaritySerializable, RollbackWrapper,
@@ -30,32 +30,39 @@ use crate::vm::types::FunctionType;
 use crate::vm::ClarityVersion;
 
 pub struct AnalysisDatabase<'a> {
-    store: RollbackWrapper<'a>,
+    pub(crate) store: RollbackWrapper<'a>,
 }
 
 impl<'a> AnalysisDatabase<'a> {
+    pub const STORAGE_KEY: &'static str = "analysis";
+
     pub fn new(store: &'a mut dyn ClarityBackingStore) -> AnalysisDatabase<'a> {
         AnalysisDatabase {
             store: RollbackWrapper::new(store),
         }
     }
+
     pub fn new_with_rollback_wrapper(store: RollbackWrapper<'a>) -> AnalysisDatabase<'a> {
         AnalysisDatabase { store }
+    }
+
+    pub fn destroy(self) -> RollbackWrapper<'a> {
+        self.store
     }
 
     pub fn execute<F, T, E>(&mut self, f: F) -> Result<T, E>
     where
         F: FnOnce(&mut Self) -> Result<T, E>,
-        E: From<CheckErrors>,
+        E: From<StaticCheckErrorKind>,
     {
         self.begin();
         let result = f(self).or_else(|e| {
             self.roll_back()
-                .map_err(|e| CheckErrors::Expects(format!("{e:?}")))?;
+                .map_err(|e| StaticCheckErrorKind::Expects(format!("{e:?}")))?;
             Err(e)
         })?;
         self.commit()
-            .map_err(|e| CheckErrors::Expects(format!("{e:?}")))?;
+            .map_err(|e| StaticCheckErrorKind::Expects(format!("{e:?}")))?;
         Ok(result)
     }
 
@@ -63,20 +70,16 @@ impl<'a> AnalysisDatabase<'a> {
         self.store.nest();
     }
 
-    pub fn commit(&mut self) -> Result<(), CheckError> {
+    pub fn commit(&mut self) -> Result<(), StaticCheckError> {
         self.store
             .commit()
-            .map_err(|e| CheckErrors::Expects(format!("{e:?}")).into())
+            .map_err(|e| StaticCheckErrorKind::Expects(format!("{e:?}")).into())
     }
 
-    pub fn roll_back(&mut self) -> Result<(), CheckError> {
+    pub fn roll_back(&mut self) -> Result<(), StaticCheckError> {
         self.store
             .rollback()
-            .map_err(|e| CheckErrors::Expects(format!("{e:?}")).into())
-    }
-
-    pub fn storage_key() -> &'static str {
-        "analysis"
+            .map_err(|e| StaticCheckErrorKind::Expects(format!("{e:?}")).into())
     }
 
     // used by tests to ensure that
@@ -92,23 +95,23 @@ impl<'a> AnalysisDatabase<'a> {
 
     pub fn has_contract(&mut self, contract_identifier: &QualifiedContractIdentifier) -> bool {
         self.store
-            .has_metadata_entry(contract_identifier, AnalysisDatabase::storage_key())
+            .has_metadata_entry(contract_identifier, Self::STORAGE_KEY)
     }
 
     /// Load a contract from the database, without canonicalizing its types.
     pub fn load_contract_non_canonical(
         &mut self,
         contract_identifier: &QualifiedContractIdentifier,
-    ) -> Result<Option<ContractAnalysis>, CheckError> {
+    ) -> Result<Option<ContractAnalysis>, StaticCheckError> {
         self.store
-            .get_metadata(contract_identifier, AnalysisDatabase::storage_key())
+            .get_metadata(contract_identifier, Self::STORAGE_KEY)
             // treat NoSuchContract error thrown by get_metadata as an Option::None --
-            //    the analysis will propagate that as a CheckError anyways.
+            //    the analysis will propagate that as a StaticCheckError anyways.
             .ok()
             .flatten()
             .map(|x| {
                 ContractAnalysis::deserialize(&x).map_err(|_| {
-                    CheckErrors::Expects("Bad data deserialized from DB".into()).into()
+                    StaticCheckErrorKind::Expects("Bad data deserialized from DB".into()).into()
                 })
             })
             .transpose()
@@ -118,17 +121,18 @@ impl<'a> AnalysisDatabase<'a> {
         &mut self,
         contract_identifier: &QualifiedContractIdentifier,
         epoch: &StacksEpochId,
-    ) -> Result<Option<ContractAnalysis>, CheckError> {
+    ) -> Result<Option<ContractAnalysis>, StaticCheckError> {
         Ok(self
             .store
-            .get_metadata(contract_identifier, AnalysisDatabase::storage_key())
+            .get_metadata(contract_identifier, Self::STORAGE_KEY)
             // treat NoSuchContract error thrown by get_metadata as an Option::None --
-            //    the analysis will propagate that as a CheckError anyways.
+            //    the analysis will propagate that as a StaticCheckError anyways.
             .ok()
             .flatten()
             .map(|x| {
-                ContractAnalysis::deserialize(&x)
-                    .map_err(|_| CheckErrors::Expects("Bad data deserialized from DB".into()))
+                ContractAnalysis::deserialize(&x).map_err(|_| {
+                    StaticCheckErrorKind::Expects("Bad data deserialized from DB".into())
+                })
             })
             .transpose()?
             .map(|mut x| {
@@ -141,29 +145,34 @@ impl<'a> AnalysisDatabase<'a> {
         &mut self,
         contract_identifier: &QualifiedContractIdentifier,
         contract: &ContractAnalysis,
-    ) -> Result<(), CheckError> {
-        let key = AnalysisDatabase::storage_key();
+    ) -> Result<(), StaticCheckError> {
+        let key = Self::STORAGE_KEY;
         if self.store.has_metadata_entry(contract_identifier, key) {
-            return Err(CheckErrors::ContractAlreadyExists(contract_identifier.to_string()).into());
+            return Err(StaticCheckErrorKind::ContractAlreadyExists(
+                contract_identifier.to_string(),
+            )
+            .into());
         }
 
         self.store
             .insert_metadata(contract_identifier, key, &contract.serialize())
-            .map_err(|e| CheckErrors::Expects(format!("{e:?}")))?;
+            .map_err(|e| StaticCheckErrorKind::Expects(format!("{e:?}")))?;
         Ok(())
     }
 
     pub fn get_clarity_version(
         &mut self,
         contract_identifier: &QualifiedContractIdentifier,
-    ) -> Result<ClarityVersion, CheckError> {
+    ) -> Result<ClarityVersion, StaticCheckError> {
         // TODO: this function loads the whole contract to obtain the function type.
         //         but it doesn't need to -- rather this information can just be
         //         stored as its own entry. the analysis cost tracking currently only
         //         charges based on the function type size.
         let contract = self
             .load_contract_non_canonical(contract_identifier)?
-            .ok_or(CheckErrors::NoSuchContract(contract_identifier.to_string()))?;
+            .ok_or(StaticCheckErrorKind::NoSuchContract(
+                contract_identifier.to_string(),
+            ))?;
         Ok(contract.clarity_version)
     }
 
@@ -172,14 +181,16 @@ impl<'a> AnalysisDatabase<'a> {
         contract_identifier: &QualifiedContractIdentifier,
         function_name: &str,
         epoch: &StacksEpochId,
-    ) -> Result<Option<FunctionType>, CheckError> {
+    ) -> Result<Option<FunctionType>, StaticCheckError> {
         // TODO: this function loads the whole contract to obtain the function type.
         //         but it doesn't need to -- rather this information can just be
         //         stored as its own entry. the analysis cost tracking currently only
         //         charges based on the function type size.
         let contract = self
             .load_contract_non_canonical(contract_identifier)?
-            .ok_or(CheckErrors::NoSuchContract(contract_identifier.to_string()))?;
+            .ok_or(StaticCheckErrorKind::NoSuchContract(
+                contract_identifier.to_string(),
+            ))?;
         Ok(contract
             .get_public_function_type(function_name)
             .map(|x| x.canonicalize(epoch)))
@@ -190,14 +201,16 @@ impl<'a> AnalysisDatabase<'a> {
         contract_identifier: &QualifiedContractIdentifier,
         function_name: &str,
         epoch: &StacksEpochId,
-    ) -> Result<Option<FunctionType>, CheckError> {
+    ) -> Result<Option<FunctionType>, StaticCheckError> {
         // TODO: this function loads the whole contract to obtain the function type.
         //         but it doesn't need to -- rather this information can just be
         //         stored as its own entry. the analysis cost tracking currently only
         //         charges based on the function type size.
         let contract = self
             .load_contract_non_canonical(contract_identifier)?
-            .ok_or(CheckErrors::NoSuchContract(contract_identifier.to_string()))?;
+            .ok_or(StaticCheckErrorKind::NoSuchContract(
+                contract_identifier.to_string(),
+            ))?;
         Ok(contract
             .get_read_only_function_type(function_name)
             .map(|x| x.canonicalize(epoch)))
@@ -208,14 +221,16 @@ impl<'a> AnalysisDatabase<'a> {
         contract_identifier: &QualifiedContractIdentifier,
         trait_name: &str,
         epoch: &StacksEpochId,
-    ) -> Result<Option<BTreeMap<ClarityName, FunctionSignature>>, CheckError> {
+    ) -> Result<Option<BTreeMap<ClarityName, FunctionSignature>>, StaticCheckError> {
         // TODO: this function loads the whole contract to obtain the function type.
         //         but it doesn't need to -- rather this information can just be
         //         stored as its own entry. the analysis cost tracking currently only
         //         charges based on the function type size.
         let contract = self
             .load_contract_non_canonical(contract_identifier)?
-            .ok_or(CheckErrors::NoSuchContract(contract_identifier.to_string()))?;
+            .ok_or(StaticCheckErrorKind::NoSuchContract(
+                contract_identifier.to_string(),
+            ))?;
         Ok(contract.get_defined_trait(trait_name).map(|trait_map| {
             trait_map
                 .iter()
@@ -227,14 +242,12 @@ impl<'a> AnalysisDatabase<'a> {
     pub fn get_implemented_traits(
         &mut self,
         contract_identifier: &QualifiedContractIdentifier,
-    ) -> Result<BTreeSet<TraitIdentifier>, CheckError> {
+    ) -> Result<BTreeSet<TraitIdentifier>, StaticCheckError> {
         let contract = self
             .load_contract_non_canonical(contract_identifier)?
-            .ok_or(CheckErrors::NoSuchContract(contract_identifier.to_string()))?;
+            .ok_or(StaticCheckErrorKind::NoSuchContract(
+                contract_identifier.to_string(),
+            ))?;
         Ok(contract.implemented_traits)
-    }
-
-    pub fn destroy(self) -> RollbackWrapper<'a> {
-        self.store
     }
 }
